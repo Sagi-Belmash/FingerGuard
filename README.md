@@ -1,0 +1,52 @@
+# AntiFingerBiting
+
+Watches you through the webcam and shows a pop-up ("Stop biting your fingers!")
+plus a short beep when your fingertips stay near your mouth for about 0.7 seconds.
+
+Everything runs locally. Frames are analyzed in memory and discarded. Nothing is
+recorded or uploaded.
+
+## Use it
+
+| What | How |
+|---|---|
+| Start in the background | double-click `start.bat` |
+| See what the camera detects | double-click `preview.bat` (`p` = pause, `q` = quit) |
+| Stop it | double-click `stop.bat` |
+| Start automatically at login | `powershell -ExecutionPolicy Bypass -File install_startup.ps1` |
+| Turn off auto-start | `powershell -ExecutionPolicy Bypass -File install_startup.ps1 -Remove` |
+
+The pop-up stays while your fingers are at your mouth and closes by itself
+half a second after you move them away (or after 60 seconds at most).
+To pause it while you eat, run `stop.bat`, then `start.bat` afterwards.
+
+## If it stops working
+
+Open `finger_guard.log` in this folder. Once a minute it writes a status line
+like `face seen 90%, hands seen 5%`. If `face seen` is low, the camera can't see
+you well (lighting, angle, or another app is using the camera). If the camera is
+busy or disconnected, the program now waits and retries on its own instead of
+quitting.
+
+## Tuning
+
+Edit the values at the top of `finger_guard.py`:
+
+- `NEAR_RATIO` (0.30): how close counts as "near", as a fraction of your face
+  width. Lower it if you get false alarms, raise it if it misses you.
+- `HOLD_SECONDS` (0.7): how long your fingers must stay near before it alerts.
+- `CLEAR_SECONDS` (0.5): how long your fingers must be away before the pop-up closes.
+- `COOLDOWN_SECONDS` (3): minimum time between pop-ups.
+- `TARGET_FPS` (15): lower it to use less CPU.
+
+Use `preview.bat` while tuning. The circle around your mouth is the trigger
+zone, and `d=` shows how close your nearest fingertip is.
+
+## Setup (already done)
+
+```
+py -3.12 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+Requires Python 3.12. MediaPipe has no wheels for 3.14 yet.

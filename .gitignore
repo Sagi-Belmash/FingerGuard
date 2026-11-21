@@ -1,0 +1,11 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Runtime log
+finger_guard.log
+finger_guard.log.*
+
+# Personal files not part of the project
+transcript.txt

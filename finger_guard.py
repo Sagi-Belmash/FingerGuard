@@ -1,0 +1,455 @@
+"""
+AntiFingerBiting - watches your webcam and pops up a reminder when your
+fingers get close to your mouth.
+
+How it works
+------------
+* MediaPipe FaceMesh finds your mouth.
+* MediaPipe Hands finds your fingertips.
+* If a fingertip stays close to the mouth (relative to your face size) for
+  HOLD_SECONDS, a pop-up appears. Nothing is recorded or sent anywhere; frames
+  are analysed in memory and thrown away.
+
+Run:  python finger_guard.py            (runs quietly in the background)
+      python finger_guard.py --preview  (shows the camera with debug overlay)
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import logging.handlers
+import math
+import os
+import queue
+import threading
+import time
+import tkinter as tk
+
+import cv2
+import mediapipe as mp
+
+try:
+    import winsound  # Windows only; used for a short beep
+except ImportError:  # pragma: no cover
+    winsound = None
+
+log = logging.getLogger("finger_guard")
+LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "finger_guard.log")
+
+# --------------------------------------------------------------------------
+# Tunables
+# --------------------------------------------------------------------------
+CAMERA_INDEX = 0
+TARGET_FPS = 15               # analysis rate; lower = less CPU
+NEAR_RATIO = 0.30             # fingertip-to-mouth distance / face width that counts as "near"
+HOLD_SECONDS = 0.7            # must stay near this long before alerting (avoids false alarms)
+COOLDOWN_SECONDS = 3.0        # minimum gap between two pop-ups
+CLEAR_SECONDS = 0.5           # pop-up closes once your fingers have been away this long
+POPUP_MAX_SECONDS = 60        # safety net: pop-up never stays longer than this
+RETRY_SECONDS = 5             # wait before retrying a busy/disconnected camera (backs off to 60 s)
+STATUS_LOG_SECONDS = 60     # write a short status line to finger_guard.log this often
+MOUTH_MEMORY_SECONDS = 1.5   # keep last known mouth position when a hand hides the face
+MAX_HAND_TO_FACE_RATIO = 1.4  # ignore hands that look far bigger than the face (= much closer
+                              # to the camera than your head, e.g. waving at the lens)
+
+FINGERTIPS = (4, 8, 12, 16, 20)           # thumb ... pinky tips in MediaPipe Hands
+MOUTH_POINTS = (0, 17, 61, 291)           # FaceMesh: upper lip, lower lip, both corners
+FACE_EDGE_POINTS = (234, 454)             # FaceMesh: left/right edge of face
+WRIST, MIDDLE_MCP = 0, 9                  # used to measure hand size
+
+MESSAGE = "Stop biting your fingers!"
+
+
+# --------------------------------------------------------------------------
+# Pure logic (easy to test without a camera)
+# --------------------------------------------------------------------------
+def _dist(a, b):
+    return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def finger_near_mouth(mouth, face_width, hands, near_ratio=NEAR_RATIO,
+                      max_hand_ratio=MAX_HAND_TO_FACE_RATIO):
+    """Return (is_near, closest_ratio).
+
+    mouth       -- (x, y) pixel position of the mouth centre
+    face_width  -- face width in pixels
+    hands       -- list of hands, each a list of 21 (x, y) pixel landmarks
+    """
+    closest = float("inf")
+    for hand in hands:
+        hand_size = _dist(hand[WRIST], hand[MIDDLE_MCP])
+        if hand_size > max_hand_ratio * face_width:
+            continue  # hand is much closer to the camera than the face
+        for i in FINGERTIPS:
+            closest = min(closest, _dist(hand[i], mouth) / face_width)
+    return closest < near_ratio, closest
+
+
+class BiteDetector:
+    """Turns a stream of per-frame 'near / not near' into events.
+
+    update() returns "alert" when fingers have stayed near the mouth long
+    enough, "clear" once they have stayed away for CLEAR_SECONDS after an
+    alert, and None otherwise.
+    """
+
+    def __init__(self, hold=HOLD_SECONDS, cooldown=COOLDOWN_SECONDS, clear_after=CLEAR_SECONDS):
+        self.hold = hold
+        self.cooldown = cooldown
+        self.clear_after = clear_after
+        self.near_since = None
+        self.away_since = None
+        self.alert_active = False
+        self.last_alert = -1e9
+
+    def update(self, near: bool, now: float):
+        if not near:
+            self.near_since = None
+            if self.alert_active:
+                if self.away_since is None:
+                    self.away_since = now
+                if now - self.away_since >= self.clear_after:
+                    self.alert_active = False
+                    self.away_since = None
+                    return "clear"
+            return None
+
+        self.away_since = None
+        if self.alert_active:
+            return None                      # pop-up is already showing
+        if self.near_since is None:
+            self.near_since = now
+        if (now - self.near_since >= self.hold
+                and now - self.last_alert >= self.cooldown):
+            self.last_alert = now
+            self.near_since = None
+            self.alert_active = True
+            return "alert"
+        return None
+
+
+# --------------------------------------------------------------------------
+# Camera worker thread
+# --------------------------------------------------------------------------
+class CameraWorker(threading.Thread):
+    def __init__(self, events: queue.Queue, detector: BiteDetector, preview: bool):
+        super().__init__(daemon=True)
+        self.events = events
+        self.detector = detector
+        self.preview = preview
+        self.stop_flag = threading.Event()
+        self.paused = False
+
+    def run(self):
+        """Keep watching forever: if the camera is busy, unplugged or drops out
+        (another app grabbed it, the PC woke from sleep...), wait and retry
+        instead of giving up."""
+        delay = RETRY_SECONDS
+        while not self.stop_flag.is_set():
+            try:
+                if self._session() == "quit":
+                    return
+                delay = RETRY_SECONDS          # session ran fine; reset back-off
+            except Exception:
+                log.exception("Camera loop crashed; restarting")
+            if self.stop_flag.wait(delay):
+                return
+            delay = min(delay * 2, 60)
+
+    @staticmethod
+    def _new_stats(now):
+        return {"frames": 0, "mesh": 0, "det": 0, "hands": 0, "near": 0, "since": now}
+
+    def _session(self):
+        """One camera session. Returns 'quit' to stop, or None to retry."""
+        cap = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_DSHOW)
+        if not cap.isOpened():
+            log.warning("Could not open camera %s (busy or not connected); will retry", CAMERA_INDEX)
+            cap.release()
+            return None
+        log.info("Camera opened")
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+
+        face_mesh = mp.solutions.face_mesh.FaceMesh(
+            max_num_faces=1, refine_landmarks=False,
+            min_detection_confidence=0.5, min_tracking_confidence=0.5)
+        # Backup face finder: works farther away (full-range model) and at
+        # angles where FaceMesh gives up. Gives a mouth point + face box.
+        face_det = mp.solutions.face_detection.FaceDetection(
+            model_selection=1, min_detection_confidence=0.4)
+        hands_model = mp.solutions.hands.Hands(
+            max_num_hands=2, model_complexity=0,
+            min_detection_confidence=0.5, min_tracking_confidence=0.5)
+
+        last_mouth = None          # (x, y, face_width, timestamp)
+        frame_gap = 1.0 / TARGET_FPS
+        failures = 0
+        stats = self._new_stats(time.time())
+
+        try:
+            while not self.stop_flag.is_set():
+                t0 = time.time()
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    failures += 1
+                    if failures > 30:
+                        log.warning("Lost the camera feed; reopening")
+                        return None
+                    time.sleep(0.1)
+                    continue
+                failures = 0
+
+                frame = cv2.flip(frame, 1)  # mirror, so the preview feels natural
+                h, w = frame.shape[:2]
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                rgb.flags.writeable = False
+
+                face_res = face_mesh.process(rgb)
+                hand_res = hands_model.process(rgb)
+                now = time.time()
+
+                # --- mouth position -------------------------------------
+                mouth = face_w = None
+                if face_res.multi_face_landmarks:
+                    lm = face_res.multi_face_landmarks[0].landmark
+                    pts = [(lm[i].x * w, lm[i].y * h) for i in MOUTH_POINTS]
+                    mouth = (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
+                    face_w = _dist((lm[FACE_EDGE_POINTS[0]].x * w, lm[FACE_EDGE_POINTS[0]].y * h),
+                                   (lm[FACE_EDGE_POINTS[1]].x * w, lm[FACE_EDGE_POINTS[1]].y * h))
+                    last_mouth = (mouth[0], mouth[1], face_w, now)
+                    stats["mesh"] += 1
+                elif (det := face_det.process(rgb)).detections:
+                    best = max(det.detections, key=lambda d: d.score[0])
+                    data = best.location_data
+                    mc = data.relative_keypoints[3]          # MOUTH_CENTER keypoint
+                    mouth = (mc.x * w, mc.y * h)
+                    face_w = data.relative_bounding_box.width * w
+                    last_mouth = (mouth[0], mouth[1], face_w, now)
+                    stats["det"] += 1
+                elif last_mouth and now - last_mouth[3] < (
+                        10.0 if self.detector.alert_active else MOUTH_MEMORY_SECONDS):
+                    # A hand covering the face often makes tracking drop. While the
+                    # pop-up is showing, remember the mouth longer so it doesn't close
+                    # just because your hand is hiding your face.
+                    mouth, face_w = (last_mouth[0], last_mouth[1]), last_mouth[2]
+
+                # --- hands ------------------------------------------------
+                hands = []
+                if hand_res.multi_hand_landmarks:
+                    for hl in hand_res.multi_hand_landmarks:
+                        hands.append([(p.x * w, p.y * h) for p in hl.landmark])
+
+                near, ratio = False, float("inf")
+                if mouth and face_w and hands and not self.paused:
+                    near, ratio = finger_near_mouth(mouth, face_w, hands)
+
+                event = None if self.paused else self.detector.update(near, now)
+                if event == "alert":
+                    log.info("Alert: fingertip %.2f face-widths from mouth", ratio)
+                    self.events.put(("alert", None))
+                elif event == "clear":
+                    self.events.put(("clear", None))
+
+                stats["frames"] += 1
+                stats["hands"] += bool(hands)
+                stats["near"] += near
+                if now - stats["since"] >= STATUS_LOG_SECONDS:
+                    n = stats["frames"]
+                    log.info("Status: %d frames, face seen %d%% (mesh %d%%, backup %d%%), "
+                             "hands seen %d%%, near %d frames",
+                             n, 100 * (stats["mesh"] + stats["det"]) // n, 100 * stats["mesh"] // n,
+                             100 * stats["det"] // n, 100 * stats["hands"] // n, stats["near"])
+                    stats = self._new_stats(now)
+
+                if self.preview:
+                    self._draw(frame, mouth, face_w, hands, near, ratio)
+                    cv2.imshow("AntiFingerBiting preview  (p = pause, q = quit)", frame)
+                    key = cv2.waitKey(1) & 0xFF
+                    if key == ord("q"):
+                        self.events.put(("quit", None))
+                        return "quit"
+                    if key == ord("p"):
+                        self.paused = not self.paused
+
+                time.sleep(max(0.0, frame_gap - (time.time() - t0)))
+        finally:
+            cap.release()
+            face_mesh.close()
+            face_det.close()
+            hands_model.close()
+            if self.preview:
+                cv2.destroyAllWindows()
+
+    def _draw(self, frame, mouth, face_w, hands, near, ratio):
+        if mouth and face_w:
+            cv2.circle(frame, (int(mouth[0]), int(mouth[1])), int(NEAR_RATIO * face_w),
+                       (0, 0, 255) if near else (0, 200, 0), 2)
+        for hand in hands:
+            for i in FINGERTIPS:
+                cv2.circle(frame, (int(hand[i][0]), int(hand[i][1])), 5, (255, 160, 0), -1)
+        status = "PAUSED" if self.paused else ("TOO CLOSE" if near else "ok")
+        txt = f"{status}" + (f"  d={ratio:.2f}" if ratio != float("inf") else "")
+        cv2.putText(frame, txt, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
+                    (0, 0, 255) if near else (0, 200, 0), 2)
+
+
+# --------------------------------------------------------------------------
+# Pop-up UI (runs on the main thread)
+# --------------------------------------------------------------------------
+class App:
+    def __init__(self, preview: bool):
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.events: queue.Queue = queue.Queue()
+        self.detector = BiteDetector()
+        self.worker = CameraWorker(self.events, self.detector, preview)
+        self.popup = None
+
+    def run(self):
+        self.root.report_callback_exception = (
+            lambda *exc: log.error("UI error", exc_info=exc))
+        self.worker.start()
+        self.root.after(100, self._poll)
+        self.root.after(30000, self._watchdog)
+        try:
+            self.root.mainloop()
+        finally:
+            self.worker.stop_flag.set()
+            log.info("Exiting")
+
+    def _watchdog(self):
+        # If the camera thread ever died, start a fresh one.
+        if not self.worker.is_alive() and not self.worker.stop_flag.is_set():
+            log.warning("Camera thread was not running; restarting it")
+            self.worker = CameraWorker(self.events, self.detector, self.worker.preview)
+            self.worker.start()
+        self.root.after(30000, self._watchdog)
+
+    def _poll(self):
+        try:
+            while True:
+                kind, payload = self.events.get_nowait()
+                if kind == "alert":
+                    self._show_popup()
+                elif kind == "clear":
+                    if self.popup is not None and self.popup.winfo_exists():
+                        self.popup.destroy()
+                elif kind == "quit":
+                    self.root.quit()
+                    return
+        except queue.Empty:
+            pass
+        self.root.after(100, self._poll)
+
+    def _show_popup(self):
+        if self.popup is not None and self.popup.winfo_exists():
+            return
+        if winsound:
+            threading.Thread(target=winsound.MessageBeep, args=(winsound.MB_ICONEXCLAMATION,),
+                             daemon=True).start()
+
+        win = tk.Toplevel(self.root)
+        self.popup = win
+        win.title("AntiFingerBiting")
+        win.attributes("-topmost", True)
+        win.configure(bg="#b3261e")
+        win.resizable(False, False)
+
+        tk.Label(win, text="✋", font=("Segoe UI Emoji", 48), bg="#b3261e", fg="white"
+                 ).pack(padx=40, pady=(20, 0))
+        tk.Label(win, text=MESSAGE, font=("Segoe UI", 20, "bold"), bg="#b3261e", fg="white"
+                 ).pack(padx=40, pady=(0, 25))
+
+        win.update_idletasks()
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        win.geometry(f"+{(sw - win.winfo_width()) // 2}+{sh // 5}")
+        win.update()
+        self._force_front(win)
+        win.after(POPUP_MAX_SECONDS * 1000, lambda: win.winfo_exists() and win.destroy())
+
+    def _force_front(self, win, keep_on_top=True):
+        """Push the pop-up above everything, including full-screen apps.
+
+        Windows normally refuses to let a background program take the
+        foreground, and full-screen apps (video players, browsers in F11,
+        games) often mark themselves 'topmost' too. Borrowing the foreground
+        window's input queue lets us become the active topmost window, which
+        puts us above them. We repeat it while the pop-up is open in case the
+        full-screen app grabs the top spot back.
+        """
+        if not win.winfo_exists():
+            return
+        try:
+            import ctypes
+            user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+            hwnd = user32.GetParent(win.winfo_id()) or win.winfo_id()
+            HWND_TOPMOST = -1
+            SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW = 0x0002, 0x0001, 0x0040
+            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+            fg = user32.GetForegroundWindow()
+            if fg and fg != hwnd:
+                fg_thread = user32.GetWindowThreadProcessId(fg, None)
+                me = kernel32.GetCurrentThreadId()
+                attached = fg_thread != me and user32.AttachThreadInput(me, fg_thread, True)
+                try:
+                    user32.BringWindowToTop(hwnd)
+                    user32.SetForegroundWindow(hwnd)
+                finally:
+                    if attached:
+                        user32.AttachThreadInput(me, fg_thread, False)
+        except Exception:
+            win.attributes("-topmost", True)
+            win.lift()
+            win.focus_force()
+        if keep_on_top:
+            win.after(150, lambda: self._force_front(win))
+
+
+def _already_running() -> bool:
+    """Use a named Windows mutex so only one copy watches the camera."""
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        _already_running.handle = kernel32.CreateMutexW(None, False, "AntiFingerBiting_SingleInstance")
+        return kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
+    except Exception:
+        return False
+
+
+def main():
+    import os
+    import sys
+    # pythonw.exe (no console) has no stdout/stderr; give libraries somewhere to write.
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w")
+
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    ap.add_argument("--preview", action="store_true",
+                    help="show the camera view with a debug overlay (p = pause, q = quit)")
+    args = ap.parse_args()
+
+    handler = logging.handlers.RotatingFileHandler(LOG_FILE, maxBytes=512_000, backupCount=1,
+                                                   encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s",
+                                           "%Y-%m-%d %H:%M:%S"))
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+
+    if _already_running():
+        print("AntiFingerBiting is already running.")
+        return
+    log.info("Started (preview=%s)", args.preview)
+    try:
+        App(preview=args.preview).run()
+    except Exception:
+        log.exception("Fatal error")
+        raise
+
+
+if __name__ == "__main__":
+    main()
