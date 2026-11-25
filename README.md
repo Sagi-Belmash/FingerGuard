@@ -26,7 +26,8 @@ Open `finger_guard.log` in this folder. Once a minute it writes a status line
 like `face seen 90%, hands seen 5%`. If `face seen` is low, the camera can't see
 you well (lighting, angle, or another app is using the camera). If the camera is
 busy or disconnected, the program now waits and retries on its own instead of
-quitting.
+quitting. It also reopens the camera after a long pause (such as the PC
+sleeping) or when the feed stays very slow, and logs `Reopening the camera`.
 
 ## Tuning
 

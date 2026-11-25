@@ -49,6 +49,9 @@ CLEAR_SECONDS = 0.5           # pop-up closes once your fingers have been away t
 POPUP_MAX_SECONDS = 60        # safety net: pop-up never stays longer than this
 RETRY_SECONDS = 5             # wait before retrying a busy/disconnected camera (backs off to 60 s)
 STATUS_LOG_SECONDS = 60     # write a short status line to finger_guard.log this often
+SLEEP_GAP_SECONDS = 10        # a pause this long between frames means the PC slept; reopen the camera
+MIN_FPS = 3.0                 # a camera feed slower than this is treated as stale and reopened
+FPS_CHECK_SECONDS = 30        # how long the frame rate is measured before judging it
 MOUTH_MEMORY_SECONDS = 1.5   # keep last known mouth position when a hand hides the face
 MAX_HAND_TO_FACE_RATIO = 1.4  # ignore hands that look far bigger than the face (= much closer
                               # to the camera than your head, e.g. waving at the lens)
@@ -129,6 +132,38 @@ class BiteDetector:
         return None
 
 
+class StallDetector:
+    """Spots a camera connection that has gone stale.
+
+    After the PC wakes from sleep, reads can keep succeeding while the feed
+    crawls and shows nothing useful, so failed reads alone don't catch it.
+    check() is called once per loop and returns the reason to reopen the
+    camera, or None while all is well.
+    """
+
+    def __init__(self, now, sleep_gap=SLEEP_GAP_SECONDS, min_fps=MIN_FPS,
+                 window=FPS_CHECK_SECONDS):
+        self.sleep_gap = sleep_gap
+        self.min_fps = min_fps
+        self.window = window
+        self.last = now
+        self.window_start = now
+        self.loops = 0
+
+    def check(self, now: float):
+        gap, self.last = now - self.last, now
+        if gap > self.sleep_gap:
+            return f"{gap:.0f} s pause (PC probably slept)"
+        self.loops += 1
+        elapsed = now - self.window_start
+        if elapsed >= self.window:
+            fps = self.loops / elapsed
+            if fps < self.min_fps:
+                return f"feed too slow ({fps:.1f} frames per second)"
+            self.window_start, self.loops = now, 0
+        return None
+
+
 # --------------------------------------------------------------------------
 # Camera worker thread
 # --------------------------------------------------------------------------
@@ -187,10 +222,15 @@ class CameraWorker(threading.Thread):
         frame_gap = 1.0 / TARGET_FPS
         failures = 0
         stats = self._new_stats(time.time())
+        stall = StallDetector(time.time())
 
         try:
             while not self.stop_flag.is_set():
                 t0 = time.time()
+                reason = stall.check(t0)
+                if reason:
+                    log.warning("Reopening the camera: %s", reason)
+                    return None
                 ok, frame = cap.read()
                 if not ok or frame is None:
                     failures += 1
