@@ -13,6 +13,10 @@ asks you to **Activate** or **Terminate** it. The camera is used only after you
 click Activate. Terminate, Esc or closing the window quits the app. Nothing is
 watched while the window is waiting for your answer.
 
+If the camera sees no face for a full minute, the app stops the camera and asks
+you to **Resume** or **Terminate**. The camera stays off until you click Resume.
+Time when the PC is asleep or the camera is unavailable doesn't count.
+
 | What | How |
 |---|---|
 | Start in the background | double-click `start.bat` |
@@ -43,6 +47,7 @@ Edit the values at the top of `finger_guard.py`:
 - `HOLD_SECONDS` (0.7): how long your fingers must stay near before it alerts.
 - `CLEAR_SECONDS` (0.5): how long your fingers must be away before the pop-up closes.
 - `COOLDOWN_SECONDS` (3): minimum time between pop-ups.
+- `NO_FACE_SECONDS` (60): how long without a face before the camera is stopped.
 - `TARGET_FPS` (15): lower it to use less CPU.
 
 Use `preview.bat` while tuning. The circle around your mouth is the trigger

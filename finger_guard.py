@@ -11,7 +11,8 @@ How it works
   are analysed in memory and thrown away.
 
 Every start first shows a window with Activate and Terminate buttons. The
-camera is used only after you click Activate.
+camera is used only after you click Activate. If no face is seen for
+NO_FACE_SECONDS, the camera is stopped and a window offers Resume or Terminate.
 
 Run:  python finger_guard.py            (runs quietly in the background once activated)
       python finger_guard.py --preview  (shows the camera with debug overlay)
@@ -55,6 +56,7 @@ STATUS_LOG_SECONDS = 60     # write a short status line to finger_guard.log this
 SLEEP_GAP_SECONDS = 10        # a pause this long between frames means the PC slept; reopen the camera
 MIN_FPS = 3.0                 # a camera feed slower than this is treated as stale and reopened
 FPS_CHECK_SECONDS = 30        # how long the frame rate is measured before judging it
+NO_FACE_SECONDS = 60          # stop the camera and ask to resume after this long without a face
 MOUTH_MEMORY_SECONDS = 1.5   # keep last known mouth position when a hand hides the face
 MAX_HAND_TO_FACE_RATIO = 1.4  # ignore hands that look far bigger than the face (= much closer
                               # to the camera than your head, e.g. waving at the lens)
@@ -167,6 +169,28 @@ class StallDetector:
         return None
 
 
+class NoFaceTimer:
+    """Tracks how long the camera has gone without seeing a face.
+
+    update() is called for each frame and returns True once no face has been
+    seen for `limit` seconds. A longer break between frames than `max_gap`
+    (the PC slept, or the camera was unavailable) starts the count again,
+    because nothing was being watched then.
+    """
+
+    def __init__(self, limit=NO_FACE_SECONDS, max_gap=SLEEP_GAP_SECONDS):
+        self.limit = limit
+        self.max_gap = max_gap
+        self.since = None
+        self.last = None
+
+    def update(self, face_seen: bool, now: float) -> bool:
+        if face_seen or self.last is None or now - self.last > self.max_gap:
+            self.since = now
+        self.last = now
+        return now - self.since >= self.limit
+
+
 # --------------------------------------------------------------------------
 # Camera worker thread
 # --------------------------------------------------------------------------
@@ -178,6 +202,8 @@ class CameraWorker(threading.Thread):
         self.preview = preview
         self.stop_flag = threading.Event()
         self.paused = False
+        # Kept here, not per session, so reopening the camera doesn't reset it.
+        self.no_face = NoFaceTimer()
 
     def run(self):
         """Keep watching forever: if the camera is busy, unplugged or drops out
@@ -186,7 +212,12 @@ class CameraWorker(threading.Thread):
         delay = RETRY_SECONDS
         while not self.stop_flag.is_set():
             try:
-                if self._session() == "quit":
+                result = self._session()
+                if result == "quit":
+                    return
+                if result == "no_face":        # the camera is already released
+                    self.stop_flag.set()       # so the watchdog leaves it off
+                    self.events.put(("no_face", None))
                     return
                 delay = RETRY_SECONDS          # session ran fine; reset back-off
             except Exception:
@@ -200,7 +231,8 @@ class CameraWorker(threading.Thread):
         return {"frames": 0, "mesh": 0, "det": 0, "hands": 0, "near": 0, "since": now}
 
     def _session(self):
-        """One camera session. Returns 'quit' to stop, or None to retry."""
+        """One camera session. Returns 'quit' to stop, 'no_face' if nobody has
+        been in view for too long, or None to retry."""
         cap = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_DSHOW)
         if not cap.isOpened():
             log.warning("Could not open camera %s (busy or not connected); will retry", CAMERA_INDEX)
@@ -255,6 +287,7 @@ class CameraWorker(threading.Thread):
 
                 # --- mouth position -------------------------------------
                 mouth = face_w = None
+                face_found = False         # seen in this frame, not just remembered
                 if face_res.multi_face_landmarks:
                     lm = face_res.multi_face_landmarks[0].landmark
                     pts = [(lm[i].x * w, lm[i].y * h) for i in MOUTH_POINTS]
@@ -263,6 +296,7 @@ class CameraWorker(threading.Thread):
                                    (lm[FACE_EDGE_POINTS[1]].x * w, lm[FACE_EDGE_POINTS[1]].y * h))
                     last_mouth = (mouth[0], mouth[1], face_w, now)
                     stats["mesh"] += 1
+                    face_found = True
                 elif (det := face_det.process(rgb)).detections:
                     best = max(det.detections, key=lambda d: d.score[0])
                     data = best.location_data
@@ -271,12 +305,17 @@ class CameraWorker(threading.Thread):
                     face_w = data.relative_bounding_box.width * w
                     last_mouth = (mouth[0], mouth[1], face_w, now)
                     stats["det"] += 1
+                    face_found = True
                 elif last_mouth and now - last_mouth[3] < (
                         10.0 if self.detector.alert_active else MOUTH_MEMORY_SECONDS):
                     # A hand covering the face often makes tracking drop. While the
                     # pop-up is showing, remember the mouth longer so it doesn't close
                     # just because your hand is hiding your face.
                     mouth, face_w = (last_mouth[0], last_mouth[1]), last_mouth[2]
+
+                if self.no_face.update(face_found, now):
+                    log.info("No face for %d seconds; stopping the camera", self.no_face.limit)
+                    return "no_face"
 
                 # --- hands ------------------------------------------------
                 hands = []
@@ -361,8 +400,17 @@ class App:
             log.info("Exiting")
 
     def _ask_to_activate(self):
-        """Ask before touching the camera. Nothing opens it until Activate is
-        clicked; Terminate, Esc or closing the window quits the app."""
+        # Nothing opens the camera until Activate is clicked.
+        self._ask("Activate AntiFingerBiting?", "The camera is used only if you activate it.",
+                  "Activate", self._activate)
+
+    def _ask_to_resume(self):
+        self._ask("No face detected", "The camera is stopped. Resume watching?",
+                  "Resume", self._resume)
+
+    def _ask(self, heading, detail, go_label, go):
+        """Show a two-button window. `go_label` runs `go`; Terminate, Esc or
+        closing the window quits the app."""
         win = tk.Toplevel(self.root)
         self.prompt = win
         win.title("AntiFingerBiting")
@@ -370,15 +418,15 @@ class App:
         win.protocol("WM_DELETE_WINDOW", self._terminate)
         win.bind("<Escape>", lambda _event: self._terminate())
 
-        tk.Label(win, text="Activate AntiFingerBiting?", font=("Segoe UI", 16, "bold")
+        tk.Label(win, text=heading, font=("Segoe UI", 16, "bold")
                  ).pack(padx=40, pady=(25, 5))
-        tk.Label(win, text="The camera is used only if you activate it.", font=("Segoe UI", 11)
+        tk.Label(win, text=detail, font=("Segoe UI", 11)
                  ).pack(padx=40, pady=(0, 20))
         buttons = tk.Frame(win)
         buttons.pack(pady=(0, 25))
-        self.activate_button = tk.Button(buttons, text="Activate", width=12,
-                                         font=("Segoe UI", 11), command=self._activate)
-        self.activate_button.pack(side="left", padx=10)
+        self.go_button = tk.Button(buttons, text=go_label, width=12,
+                                   font=("Segoe UI", 11), command=go)
+        self.go_button.pack(side="left", padx=10)
         self.terminate_button = tk.Button(buttons, text="Terminate", width=12,
                                           font=("Segoe UI", 11), command=self._terminate)
         self.terminate_button.pack(side="left", padx=10)
@@ -397,8 +445,16 @@ class App:
         self.root.after(100, self._poll)
         self.root.after(30000, self._watchdog)   # only once active: it starts the camera
 
+    def _resume(self):
+        # _poll and _watchdog are still scheduled; only the camera needs restarting.
+        log.info("Resumed")
+        self.prompt.destroy()
+        self.detector = BiteDetector()
+        self.worker = CameraWorker(self.events, self.detector, self.worker.preview)
+        self.worker.start()
+
     def _terminate(self):
-        log.info("Terminated at the startup window")
+        log.info("Terminated from the pop-up window")
         self.root.quit()
 
     def _watchdog(self):
@@ -416,14 +472,20 @@ class App:
                 if kind == "alert":
                     self._show_popup()
                 elif kind == "clear":
-                    if self.popup is not None and self.popup.winfo_exists():
-                        self.popup.destroy()
+                    self._close_popup()
+                elif kind == "no_face":
+                    self._close_popup()
+                    self._ask_to_resume()
                 elif kind == "quit":
                     self.root.quit()
                     return
         except queue.Empty:
             pass
         self.root.after(100, self._poll)
+
+    def _close_popup(self):
+        if self.popup is not None and self.popup.winfo_exists():
+            self.popup.destroy()
 
     def _show_popup(self):
         if self.popup is not None and self.popup.winfo_exists():
