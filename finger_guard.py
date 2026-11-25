@@ -10,7 +10,10 @@ How it works
   HOLD_SECONDS, a pop-up appears. Nothing is recorded or sent anywhere; frames
   are analysed in memory and thrown away.
 
-Run:  python finger_guard.py            (runs quietly in the background)
+Every start first shows a window with Activate and Terminate buttons. The
+camera is used only after you click Activate.
+
+Run:  python finger_guard.py            (runs quietly in the background once activated)
       python finger_guard.py --preview  (shows the camera with debug overlay)
 """
 
@@ -350,14 +353,53 @@ class App:
     def run(self):
         self.root.report_callback_exception = (
             lambda *exc: log.error("UI error", exc_info=exc))
-        self.worker.start()
-        self.root.after(100, self._poll)
-        self.root.after(30000, self._watchdog)
+        self.root.after(0, self._ask_to_activate)
         try:
             self.root.mainloop()
         finally:
             self.worker.stop_flag.set()
             log.info("Exiting")
+
+    def _ask_to_activate(self):
+        """Ask before touching the camera. Nothing opens it until Activate is
+        clicked; Terminate, Esc or closing the window quits the app."""
+        win = tk.Toplevel(self.root)
+        self.prompt = win
+        win.title("AntiFingerBiting")
+        win.resizable(False, False)
+        win.protocol("WM_DELETE_WINDOW", self._terminate)
+        win.bind("<Escape>", lambda _event: self._terminate())
+
+        tk.Label(win, text="Activate AntiFingerBiting?", font=("Segoe UI", 16, "bold")
+                 ).pack(padx=40, pady=(25, 5))
+        tk.Label(win, text="The camera is used only if you activate it.", font=("Segoe UI", 11)
+                 ).pack(padx=40, pady=(0, 20))
+        buttons = tk.Frame(win)
+        buttons.pack(pady=(0, 25))
+        self.activate_button = tk.Button(buttons, text="Activate", width=12,
+                                         font=("Segoe UI", 11), command=self._activate)
+        self.activate_button.pack(side="left", padx=10)
+        self.terminate_button = tk.Button(buttons, text="Terminate", width=12,
+                                          font=("Segoe UI", 11), command=self._terminate)
+        self.terminate_button.pack(side="left", padx=10)
+
+        win.update_idletasks()
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        win.geometry(f"+{(sw - win.winfo_width()) // 2}+{sh // 3}")
+        win.attributes("-topmost", True)
+        win.update()
+        self._force_front(win, keep_on_top=False)
+
+    def _activate(self):
+        log.info("Activated")
+        self.prompt.destroy()
+        self.worker.start()
+        self.root.after(100, self._poll)
+        self.root.after(30000, self._watchdog)   # only once active: it starts the camera
+
+    def _terminate(self):
+        log.info("Terminated at the startup window")
+        self.root.quit()
 
     def _watchdog(self):
         # If the camera thread ever died, start a fresh one.

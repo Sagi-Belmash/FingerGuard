@@ -8,6 +8,11 @@ recorded or uploaded.
 
 ## Use it
 
+Every time the app starts (including preview and auto-start at login), a window
+asks you to **Activate** or **Terminate** it. The camera is used only after you
+click Activate. Terminate, Esc or closing the window quits the app. Nothing is
+watched while the window is waiting for your answer.
+
 | What | How |
 |---|---|
 | Start in the background | double-click `start.bat` |
