@@ -9,3 +9,8 @@ finger_guard.log.*
 
 # Personal files not part of the project
 transcript.txt
+
+# Build output of build_exe.bat
+build/
+dist/
+*.spec

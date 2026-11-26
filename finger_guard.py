@@ -1,5 +1,5 @@
 """
-AntiFingerBiting - watches your webcam and pops up a reminder when your
+FingerGuard - watches your webcam and pops up a reminder when your
 fingers get close to your mouth.
 
 How it works
@@ -26,6 +26,7 @@ import logging.handlers
 import math
 import os
 import queue
+import sys
 import threading
 import time
 import tkinter as tk
@@ -39,7 +40,13 @@ except ImportError:  # pragma: no cover
     winsound = None
 
 log = logging.getLogger("finger_guard")
-LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "finger_guard.log")
+# In the .exe, __file__ is in a temporary folder that is deleted on exit, so the
+# log goes next to the .exe instead.
+APP_DIR = os.path.dirname(os.path.abspath(
+    sys.executable if getattr(sys, "frozen", False) else __file__))
+LOG_FILE = os.path.join(APP_DIR, "finger_guard.log")
+# Bundled inside the .exe, so it is found next to __file__ in both cases.
+ICON_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo.ico")
 
 # --------------------------------------------------------------------------
 # Tunables
@@ -347,7 +354,7 @@ class CameraWorker(threading.Thread):
 
                 if self.preview:
                     self._draw(frame, mouth, face_w, hands, near, ratio)
-                    cv2.imshow("AntiFingerBiting preview  (p = pause, q = quit)", frame)
+                    cv2.imshow("FingerGuard preview  (p = pause, q = quit)", frame)
                     key = cv2.waitKey(1) & 0xFF
                     if key == ord("q"):
                         self.events.put(("quit", None))
@@ -384,6 +391,10 @@ class App:
     def __init__(self, preview: bool):
         self.root = tk.Tk()
         self.root.withdraw()
+        try:
+            self.root.iconbitmap(default=ICON_FILE)  # also used by every pop-up
+        except tk.TclError:
+            log.warning("Could not load the window icon from %s", ICON_FILE)
         self.events: queue.Queue = queue.Queue()
         self.detector = BiteDetector()
         self.worker = CameraWorker(self.events, self.detector, preview)
@@ -401,7 +412,7 @@ class App:
 
     def _ask_to_activate(self):
         # Nothing opens the camera until Activate is clicked.
-        self._ask("Activate AntiFingerBiting?", "The camera is used only if you activate it.",
+        self._ask("Activate FingerGuard?", "The camera is used only if you activate it.",
                   "Activate", self._activate)
 
     def _ask_to_resume(self):
@@ -413,7 +424,7 @@ class App:
         closing the window quits the app."""
         win = tk.Toplevel(self.root)
         self.prompt = win
-        win.title("AntiFingerBiting")
+        win.title("FingerGuard")
         win.resizable(False, False)
         win.protocol("WM_DELETE_WINDOW", self._terminate)
         win.bind("<Escape>", lambda _event: self._terminate())
@@ -496,7 +507,7 @@ class App:
 
         win = tk.Toplevel(self.root)
         self.popup = win
-        win.title("AntiFingerBiting")
+        win.title("FingerGuard")
         win.attributes("-topmost", True)
         win.configure(bg="#b3261e")
         win.resizable(False, False)
@@ -557,7 +568,7 @@ def _already_running() -> bool:
     try:
         import ctypes
         kernel32 = ctypes.windll.kernel32
-        _already_running.handle = kernel32.CreateMutexW(None, False, "AntiFingerBiting_SingleInstance")
+        _already_running.handle = kernel32.CreateMutexW(None, False, "FingerGuard_SingleInstance")
         return kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
     except Exception:
         return False
@@ -585,7 +596,7 @@ def main():
     log.setLevel(logging.INFO)
 
     if _already_running():
-        print("AntiFingerBiting is already running.")
+        print("FingerGuard is already running.")
         return
     log.info("Started (preview=%s)", args.preview)
     try:

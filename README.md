@@ -1,4 +1,4 @@
-# AntiFingerBiting
+# FingerGuard
 
 Watches you through the webcam and shows a pop-up ("Stop biting your fingers!")
 plus a short beep when your fingertips stay near your mouth for about 0.7 seconds.
@@ -28,6 +28,15 @@ Time when the PC is asleep or the camera is unavailable doesn't count.
 The pop-up stays while your fingers are at your mouth and closes by itself
 half a second after you move them away (or after 60 seconds at most).
 To pause it while you eat, run `stop.bat`, then `start.bat` afterwards.
+
+## The .exe
+
+`build_exe.bat` builds `dist\FingerGuard.exe`, a single file that runs
+without Python. Its icon is `logo.ico`. Double-click it to start; it can take a
+few seconds to open. It writes `finger_guard.log` next to itself, so keep it in a
+folder you can write to. `stop.bat` doesn't stop the .exe; end it in Task Manager,
+or run `taskkill /IM FingerGuard.exe /F`. Run `build_exe.bat` again after
+changing the code.
 
 ## If it stops working
 
