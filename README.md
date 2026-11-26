@@ -17,26 +17,34 @@ If the camera sees no face for a full minute, the app stops the camera and asks
 you to **Resume** or **Terminate**. The camera stays off until you click Resume.
 Time when the PC is asleep or the camera is unavailable doesn't count.
 
+While it runs, the FingerGuard icon (the hand) sits among the taskbar's hidden
+icons (the `^` arrow next to the clock). Click it for a menu:
+
+- **Pause** turns the camera off; the menu then shows **Resume**, which turns it
+  back on. Resume also answers an open Activate or Resume window.
+- **Stop** quits the app.
+
+Hovering over the icon shows whether it is watching or off.
+
 | What | How |
 |---|---|
 | Start in the background | double-click `start.bat` |
 | See what the camera detects | double-click `preview.bat` (`p` = pause, `q` = quit) |
-| Stop it | double-click `stop.bat` |
+| Pause or stop it | click the tray icon, or double-click `stop.bat` to stop |
 | Start automatically at login | `powershell -ExecutionPolicy Bypass -File install_startup.ps1` |
 | Turn off auto-start | `powershell -ExecutionPolicy Bypass -File install_startup.ps1 -Remove` |
 
 The pop-up stays while your fingers are at your mouth and closes by itself
 half a second after you move them away (or after 60 seconds at most).
-To pause it while you eat, run `stop.bat`, then `start.bat` afterwards.
+To pause it while you eat, choose Pause from the tray icon, then Resume afterwards.
 
 ## The .exe
 
 `build_exe.bat` builds `dist\FingerGuard.exe`, a single file that runs
 without Python. Its icon is `logo.ico`. Double-click it to start; it can take a
 few seconds to open. It writes `finger_guard.log` next to itself, so keep it in a
-folder you can write to. `stop.bat` doesn't stop the .exe; end it in Task Manager,
-or run `taskkill /IM FingerGuard.exe /F`. Run `build_exe.bat` again after
-changing the code.
+folder you can write to. Stop it from its tray icon; `stop.bat` doesn't stop the
+.exe. Run `build_exe.bat` again after changing the code.
 
 ## If it stops working
 

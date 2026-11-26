@@ -13,6 +13,8 @@ How it works
 Every start first shows a window with Activate and Terminate buttons. The
 camera is used only after you click Activate. If no face is seen for
 NO_FACE_SECONDS, the camera is stopped and a window offers Resume or Terminate.
+While running, an icon among the taskbar's hidden icons offers Pause/Resume
+(turns the camera off and on) and Stop.
 
 Run:  python finger_guard.py            (runs quietly in the background once activated)
       python finger_guard.py --preview  (shows the camera with debug overlay)
@@ -38,6 +40,13 @@ try:
     import winsound  # Windows only; used for a short beep
 except ImportError:  # pragma: no cover
     winsound = None
+
+try:  # tray icon; the app still runs without it
+    import pystray
+    from PIL import Image
+    WM_LBUTTONUP, WM_RBUTTONUP = 0x0202, 0x0205
+except ImportError:  # pragma: no cover
+    pystray = None
 
 log = logging.getLogger("finger_guard")
 # In the .exe, __file__ is in a temporary folder that is deleted on exit, so the
@@ -387,6 +396,16 @@ class CameraWorker(threading.Thread):
 # --------------------------------------------------------------------------
 # Pop-up UI (runs on the main thread)
 # --------------------------------------------------------------------------
+if pystray is not None:
+    class TrayIcon(pystray.Icon):
+        """Opens the menu on a left click too, not only a right click."""
+
+        def _on_notify(self, wparam, lparam):
+            if lparam == WM_LBUTTONUP:
+                lparam = WM_RBUTTONUP
+            super()._on_notify(wparam, lparam)
+
+
 class App:
     def __init__(self, preview: bool):
         self.root = tk.Tk()
@@ -396,19 +415,81 @@ class App:
         except tk.TclError:
             log.warning("Could not load the window icon from %s", ICON_FILE)
         self.events: queue.Queue = queue.Queue()
+        self.preview = preview
         self.detector = BiteDetector()
-        self.worker = CameraWorker(self.events, self.detector, preview)
+        self.worker = None         # created when the camera is started
+        self.watching = False      # True while the camera is on
         self.popup = None
+        self.prompt = None
+        self.prompt_go = None      # what the open prompt's first button does
+        self.tray = None
 
     def run(self):
         self.root.report_callback_exception = (
             lambda *exc: log.error("UI error", exc_info=exc))
+        self._start_tray()
         self.root.after(0, self._ask_to_activate)
+        self.root.after(100, self._poll)
         try:
             self.root.mainloop()
         finally:
-            self.worker.stop_flag.set()
+            if self.worker:
+                self.worker.stop_flag.set()
+            if self.tray:
+                self.tray.stop()
             log.info("Exiting")
+
+    # --- tray icon ---------------------------------------------------------
+    def _start_tray(self):
+        """Show an icon among the taskbar's hidden icons. Clicking it offers
+        Pause/Resume and Stop. Its clicks arrive on the tray's own thread, so
+        they are passed to the UI thread through the event queue."""
+        if pystray is None:
+            log.warning("pystray is not installed; running without a tray icon")
+            return
+        try:
+            menu = pystray.Menu(
+                pystray.MenuItem(lambda _item: "Pause" if self.watching else "Resume",
+                                 lambda: self.events.put(("tray_toggle", None))),
+                pystray.MenuItem("Stop", lambda: self.events.put(("tray_stop", None))))
+            self.tray = TrayIcon("FingerGuard", Image.open(ICON_FILE),
+                                 "FingerGuard: off", menu)
+            self.tray.run_detached()
+        except Exception:
+            log.exception("Could not create the tray icon")
+            self.tray = None
+
+    def _set_watching(self, watching: bool):
+        self.watching = watching
+        if self.tray:
+            self.tray.title = "FingerGuard: watching" if watching else "FingerGuard: off"
+            self.tray.update_menu()
+
+    def _tray_toggle(self):
+        if self.watching:
+            log.info("Paused from the tray")
+            self._stop_camera()
+            self._close_popup()
+        elif self.prompt is not None and self.prompt.winfo_exists():
+            self.prompt_go()       # same as clicking Activate / Resume in the window
+        else:
+            log.info("Resumed from the tray")
+            self._start_camera()
+
+    # --- camera --------------------------------------------------------------
+    def _start_camera(self):
+        if self.worker and self.worker.is_alive():
+            self.worker.stop_flag.set()
+            self.worker.join(timeout=2)  # let it release the camera first
+        self.detector = BiteDetector()
+        self.worker = CameraWorker(self.events, self.detector, self.preview)
+        self.worker.start()
+        self._set_watching(True)
+
+    def _stop_camera(self):
+        if self.worker:
+            self.worker.stop_flag.set()  # the watchdog leaves a stopped worker alone
+        self._set_watching(False)
 
     def _ask_to_activate(self):
         # Nothing opens the camera until Activate is clicked.
@@ -424,6 +505,7 @@ class App:
         closing the window quits the app."""
         win = tk.Toplevel(self.root)
         self.prompt = win
+        self.prompt_go = go
         win.title("FingerGuard")
         win.resizable(False, False)
         win.protocol("WM_DELETE_WINDOW", self._terminate)
@@ -452,17 +534,14 @@ class App:
     def _activate(self):
         log.info("Activated")
         self.prompt.destroy()
-        self.worker.start()
-        self.root.after(100, self._poll)
+        self._start_camera()
         self.root.after(30000, self._watchdog)   # only once active: it starts the camera
 
     def _resume(self):
-        # _poll and _watchdog are still scheduled; only the camera needs restarting.
+        # _watchdog is still scheduled; only the camera needs restarting.
         log.info("Resumed")
         self.prompt.destroy()
-        self.detector = BiteDetector()
-        self.worker = CameraWorker(self.events, self.detector, self.worker.preview)
-        self.worker.start()
+        self._start_camera()
 
     def _terminate(self):
         log.info("Terminated from the pop-up window")
@@ -472,7 +551,7 @@ class App:
         # If the camera thread ever died, start a fresh one.
         if not self.worker.is_alive() and not self.worker.stop_flag.is_set():
             log.warning("Camera thread was not running; restarting it")
-            self.worker = CameraWorker(self.events, self.detector, self.worker.preview)
+            self.worker = CameraWorker(self.events, self.detector, self.preview)
             self.worker.start()
         self.root.after(30000, self._watchdog)
 
@@ -480,13 +559,20 @@ class App:
         try:
             while True:
                 kind, payload = self.events.get_nowait()
-                if kind == "alert":
+                if kind == "alert" and self.watching:
                     self._show_popup()
                 elif kind == "clear":
                     self._close_popup()
-                elif kind == "no_face":
+                elif kind == "no_face" and self.watching:
+                    self._set_watching(False)
                     self._close_popup()
                     self._ask_to_resume()
+                elif kind == "tray_toggle":
+                    self._tray_toggle()
+                elif kind == "tray_stop":
+                    log.info("Stopped from the tray")
+                    self.root.quit()
+                    return
                 elif kind == "quit":
                     self.root.quit()
                     return
