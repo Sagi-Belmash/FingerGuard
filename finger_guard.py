@@ -72,7 +72,7 @@ STATUS_LOG_SECONDS = 60     # write a short status line to finger_guard.log this
 SLEEP_GAP_SECONDS = 10        # a pause this long between frames means the PC slept; reopen the camera
 MIN_FPS = 3.0                 # a camera feed slower than this is treated as stale and reopened
 FPS_CHECK_SECONDS = 30        # how long the frame rate is measured before judging it
-NO_FACE_SECONDS = 60          # stop the camera and ask to resume after this long without a face
+NO_FACE_SECONDS = 300         # stop the camera and ask to resume after this long without a face
 MOUTH_MEMORY_SECONDS = 1.5   # keep last known mouth position when a hand hides the face
 MAX_HAND_TO_FACE_RATIO = 1.4  # ignore hands that look far bigger than the face (= much closer
                               # to the camera than your head, e.g. waving at the lens)
