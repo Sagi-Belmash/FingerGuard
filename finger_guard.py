@@ -13,6 +13,7 @@ How it works
 Every start first shows a window with Activate and Terminate buttons. The
 camera is used only after you click Activate. If no face is seen for
 NO_FACE_SECONDS, the camera is stopped and a window offers Resume or Terminate.
+If the camera picture stays black or frozen for BLANK_SECONDS, a window says so.
 While running, an icon among the taskbar's hidden icons offers Pause/Resume
 (turns the camera off and on) and Stop.
 
@@ -76,6 +77,10 @@ NO_FACE_SECONDS = 300         # stop the camera and ask to resume after this lon
 MOUTH_MEMORY_SECONDS = 1.5   # keep last known mouth position when a hand hides the face
 MAX_HAND_TO_FACE_RATIO = 1.4  # ignore hands that look far bigger than the face (= much closer
                               # to the camera than your head, e.g. waving at the lens)
+BLANK_SECONDS = 20            # warn once the picture has been black or frozen this long
+BLACK_LEVEL = 8               # average brightness (0-255) below this counts as a black picture
+FROZEN_CHANGE = 0.1           # average change between frames below this counts as frozen
+                              # (a real camera's noise alone changes far more than this)
 
 FINGERTIPS = (4, 8, 12, 16, 20)           # thumb ... pinky tips in MediaPipe Hands
 MOUTH_POINTS = (0, 17, 61, 291)           # FaceMesh: upper lip, lower lip, both corners
@@ -207,6 +212,49 @@ class NoFaceTimer:
         return now - self.since >= self.limit
 
 
+class BlankFeedDetector:
+    """Spots a camera picture that is black (lens covered, privacy shutter
+    closed, camera stuck) or frozen (the same image over and over, such as a
+    virtual camera's placeholder).
+
+    update() is called for each frame with its average brightness and its
+    average change from the previous frame (None for the first frame after the
+    camera opens). It returns "black" or "frozen" once the picture has been
+    like that for `limit` seconds, "recovered" when a normal picture comes back
+    after such a warning, and None otherwise. Reopening the camera doesn't
+    restart the count, because the picture is just as useless after it.
+    """
+
+    def __init__(self, limit=BLANK_SECONDS, black_level=BLACK_LEVEL,
+                 frozen_change=FROZEN_CHANGE):
+        self.limit = limit
+        self.black_level = black_level
+        self.frozen_change = frozen_change
+        self.since = None
+        self.warned = False
+
+    def update(self, brightness: float, change, now: float):
+        if brightness < self.black_level:
+            problem = "black"
+        elif change is None:
+            return None                      # can't tell yet whether it is frozen
+        elif change < self.frozen_change:
+            problem = "frozen"
+        else:
+            self.since = None
+            if self.warned:
+                self.warned = False
+                return "recovered"
+            return None
+
+        if self.since is None:
+            self.since = now
+        if not self.warned and now - self.since >= self.limit:
+            self.warned = True
+            return problem
+        return None
+
+
 # --------------------------------------------------------------------------
 # Camera worker thread
 # --------------------------------------------------------------------------
@@ -218,8 +266,9 @@ class CameraWorker(threading.Thread):
         self.preview = preview
         self.stop_flag = threading.Event()
         self.paused = False
-        # Kept here, not per session, so reopening the camera doesn't reset it.
+        # Kept here, not per session, so reopening the camera doesn't reset them.
         self.no_face = NoFaceTimer()
+        self.blank = BlankFeedDetector()
 
     def run(self):
         """Keep watching forever: if the camera is busy, unplugged or drops out
@@ -270,6 +319,7 @@ class CameraWorker(threading.Thread):
             min_detection_confidence=0.5, min_tracking_confidence=0.5)
 
         last_mouth = None          # (x, y, face_width, timestamp)
+        prev_small = None          # previous frame, shrunk, to measure how much the picture changes
         frame_gap = 1.0 / TARGET_FPS
         failures = 0
         stats = self._new_stats(time.time())
@@ -291,6 +341,22 @@ class CameraWorker(threading.Thread):
                     time.sleep(0.1)
                     continue
                 failures = 0
+
+                # --- black or frozen picture ------------------------------
+                small = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (80, 60),
+                                   interpolation=cv2.INTER_AREA)
+                brightness = float(small.mean())
+                change = None if prev_small is None else float(cv2.absdiff(small, prev_small).mean())
+                prev_small = small
+                problem = self.blank.update(brightness, change, time.time())
+                if problem == "recovered":
+                    log.info("Camera picture is back to normal")
+                    self.events.put(("camera_ok", (self, None)))
+                elif problem:
+                    log.warning("Camera picture has been %s for %d seconds (brightness %.0f, "
+                                "change %s)", problem, self.blank.limit, brightness,
+                                "n/a" if change is None else f"{change:.2f}")
+                    self.events.put(("camera_blank", (self, problem)))
 
                 frame = cv2.flip(frame, 1)  # mirror, so the preview feels natural
                 h, w = frame.shape[:2]
@@ -422,6 +488,8 @@ class App:
         self.popup = None
         self.prompt = None
         self.prompt_go = None      # what the open prompt's first button does
+        self.camera_problem = None  # "black" or "frozen" while the picture is useless
+        self.camera_warning = None  # the window saying so
         self.tray = None
 
     def run(self):
@@ -461,8 +529,16 @@ class App:
 
     def _set_watching(self, watching: bool):
         self.watching = watching
+        self._update_tray()
+
+    def _update_tray(self):
         if self.tray:
-            self.tray.title = "FingerGuard: watching" if watching else "FingerGuard: off"
+            if not self.watching:
+                self.tray.title = "FingerGuard: off"
+            elif self.camera_problem:
+                self.tray.title = f"FingerGuard: camera picture is {self.camera_problem}"
+            else:
+                self.tray.title = "FingerGuard: watching"
             self.tray.update_menu()
 
     def _tray_toggle(self):
@@ -481,6 +557,7 @@ class App:
         if self.worker and self.worker.is_alive():
             self.worker.stop_flag.set()
             self.worker.join(timeout=2)  # let it release the camera first
+        self._clear_camera_warning()     # the new worker checks the picture afresh
         self.detector = BiteDetector()
         self.worker = CameraWorker(self.events, self.detector, self.preview)
         self.worker.start()
@@ -489,6 +566,7 @@ class App:
     def _stop_camera(self):
         if self.worker:
             self.worker.stop_flag.set()  # the watchdog leaves a stopped worker alone
+        self._clear_camera_warning()
         self._set_watching(False)
 
     def _ask_to_activate(self):
@@ -564,9 +642,16 @@ class App:
                 elif kind == "clear":
                     self._close_popup()
                 elif kind == "no_face" and self.watching:
+                    self._clear_camera_warning()
                     self._set_watching(False)
                     self._close_popup()
                     self._ask_to_resume()
+                elif kind in ("camera_blank", "camera_ok") and payload[0] is self.worker:
+                    # Ignore what a camera thread that has since been replaced said.
+                    if kind == "camera_ok":
+                        self._clear_camera_warning()
+                    elif self.watching:
+                        self._show_camera_warning(payload[1])
                 elif kind == "tray_toggle":
                     self._tray_toggle()
                 elif kind == "tray_stop":
@@ -583,6 +668,53 @@ class App:
     def _close_popup(self):
         if self.popup is not None and self.popup.winfo_exists():
             self.popup.destroy()
+
+    def _show_camera_warning(self, problem):
+        """Say that the camera picture is useless. Shown once per problem; it
+        closes by itself when the picture comes back, and OK, Esc or closing
+        it only hides the window (the tray icon's tooltip still says so)."""
+        self.camera_problem = problem
+        self._update_tray()
+        if self.camera_warning is not None and self.camera_warning.winfo_exists():
+            self.camera_warning.destroy()
+        if problem == "black":
+            heading = "The camera picture is black"
+            detail = ("Is the lens covered or the camera's privacy shutter closed?\n"
+                      "FingerGuard can't see your hands until the picture is back.\n"
+                      "If the lens is clear, unplug the webcam and plug it back in.")
+        else:
+            heading = "The camera picture isn't changing"
+            detail = ("The camera may be stuck, or it may be a virtual camera.\n"
+                      "FingerGuard can't see your hands until the picture moves again.\n"
+                      "Try unplugging the webcam and plugging it back in.")
+
+        win = tk.Toplevel(self.root)
+        self.camera_warning = win
+        win.title("FingerGuard")
+        win.resizable(False, False)
+        win.protocol("WM_DELETE_WINDOW", win.destroy)
+        win.bind("<Escape>", lambda _event: win.destroy())
+        tk.Label(win, text=heading, font=("Segoe UI", 16, "bold")
+                 ).pack(padx=40, pady=(25, 5))
+        tk.Label(win, text=detail, font=("Segoe UI", 11), justify="center"
+                 ).pack(padx=40, pady=(0, 20))
+        tk.Button(win, text="OK", width=12, font=("Segoe UI", 11), command=win.destroy
+                  ).pack(pady=(0, 25))
+
+        win.update_idletasks()
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        win.geometry(f"+{(sw - win.winfo_width()) // 2}+{sh // 3}")
+        win.attributes("-topmost", True)
+        win.update()
+        self._force_front(win, keep_on_top=False)
+
+    def _clear_camera_warning(self):
+        if self.camera_problem is None:
+            return
+        self.camera_problem = None
+        if self.camera_warning is not None and self.camera_warning.winfo_exists():
+            self.camera_warning.destroy()
+        self._update_tray()
 
     def _show_popup(self):
         if self.popup is not None and self.popup.winfo_exists():

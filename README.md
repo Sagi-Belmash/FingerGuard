@@ -55,6 +55,13 @@ busy or disconnected, the program now waits and retries on its own instead of
 quitting. It also reopens the camera after a long pause (such as the PC
 sleeping) or when the feed stays very slow, and logs `Reopening the camera`.
 
+If the camera picture stays black (lens covered, privacy shutter closed, camera
+stuck) or frozen (the same image over and over, as a virtual camera such as OBS
+Virtual Camera sends when it isn't running) for 20 seconds, a window says so and
+the tray icon's tooltip reads `camera picture is black` or `is frozen`. The
+window closes by itself once the picture is back. Uncovering the lens, or
+unplugging the webcam and plugging it back in, usually fixes it.
+
 ## Tuning
 
 Edit the values at the top of `finger_guard.py`:
@@ -66,6 +73,8 @@ Edit the values at the top of `finger_guard.py`:
 - `COOLDOWN_SECONDS` (3): minimum time between pop-ups.
 - `NO_FACE_SECONDS` (300): how long without a face before the camera is stopped.
 - `TARGET_FPS` (15): lower it to use less CPU.
+- `BLANK_SECONDS` (20): how long the picture must be black or frozen before the
+  warning appears.
 
 Use `preview.bat` while tuning. The circle around your mouth is the trigger
 zone, and `d=` shows how close your nearest fingertip is.
